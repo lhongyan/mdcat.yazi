@@ -115,6 +115,36 @@ function Overlay:redraw()
 		widgets[#widgets + 1] = ui.Text.parse(doc.ansi_lines[st.cursor] or ""):area(row_rect):wrap(ui.Wrap.NO):bg(BG_CUR)
 	end
 
+	local hl_q = st.hl_query
+	if hl_q and hl_q ~= "" and doc.plain_lines then
+		local lower = not hl_q:match("%u")
+		local needle = lower and hl_q:lower() or hl_q
+		local drawn = 0
+		for i = top, last do
+			if drawn >= 60 then break end
+			local raw_line = doc.plain_lines[i] or ""
+			local text = lower and raw_line:lower() or raw_line
+			local pos = 1
+			local per_line = 0
+			while per_line < 8 and drawn < 60 do
+				local s_pos, e_pos = text:find(needle, pos, true)
+				if not s_pos then break end
+				local prefix = raw_line:sub(1, s_pos - 1):gsub("\t", "    ")
+				local seg = raw_line:sub(s_pos, e_pos)
+				local col_w = str_width(prefix)
+				local seg_w = str_width(seg)
+				if col_w < area.w and seg_w > 0 then
+					local w = math.min(seg_w, area.w - col_w)
+					local row_rect = area({ x = area.x + col_w, y = area.y + (i - top), w = w, h = 1 })
+					widgets[#widgets + 1] = ui.Text(seg):area(row_rect):fg("#282828"):bg("#d79921"):wrap(ui.Wrap.NO)
+					drawn = drawn + 1
+					per_line = per_line + 1
+				end
+				pos = e_pos + 1
+			end
+		end
+	end
+
 	local is_y = st.buf:find("y", 1, true) == 1
 	local badge = is_y and " YANK " or " MD "
 	local badge_bg = is_y and COL_YANK or COL_NORMAL
@@ -445,11 +475,12 @@ local function run_vim()
 		top = 1,
 		buf = "",
 		status_msg = "",
+		hl_query = "",
 	}
 	local n = #plain_lines
-	local ui_st = { cursor = 1, top = 1, buf = "", status_msg = "", n = n }
+	local ui_st = { cursor = 1, top = 1, buf = "", status_msg = "", n = n, hl_query = "" }
 
-	local dims = attach({ ansi_lines = raw_lines }, ui_st)
+	local dims = attach({ ansi_lines = raw_lines, plain_lines = plain_lines }, ui_st)
 	local view_h = math.max(1, (dims and dims.h or 30) - 1)
 	local cands, key_list = build_cands()
 
@@ -466,6 +497,7 @@ local function run_vim()
 		ui_st.top = st.top
 		ui_st.buf = st.buf
 		ui_st.status_msg = st.status_msg
+		ui_st.hl_query = st.hl_query or ""
 		local h = refresh(ui_st)
 		if h then view_h = math.max(1, h - 1) end
 	end
@@ -508,32 +540,77 @@ local function run_vim()
 		if update_dir then last_dir = dir end
 		st.cursor = found
 		st.top = math.max(1, found - math.floor(view_h / 2))
+		st.hl_query = last_query
 		st.status_msg = ""
 		local ord, cnt = match_stats(plain_lines, matcher, found)
 		st.status_msg = string.format("%s%s [%d/%d]", last_dir > 0 and "/" or "?", last_query, ord, cnt)
 	end
 
 	local function prompt_search(dir)
-		local dims_area = get_preview_area()
-		local a = dims_area
+		local a = get_preview_area()
 		local y = math.max(a.y, a.y + a.h - 5)
-		local val, event = ya.input({
+		local orig_cursor, orig_top = st.cursor, st.top
+		local prev_query, prev_hl = last_query, st.hl_query
+
+		local stream = ya.input({
 			title = dir > 0 and "/" or "?",
 			pos = { "top-left", x = a.x, y = y, w = math.max(20, a.w) },
 			value = "",
+			realtime = true,
+			debounce = 0.04,
 		})
-		if event == 1 and val and val ~= "" then
-			last_query = val
-			last_dir = dir
-			local matcher = make_matcher(last_query)
-			local found = search_matches(plain_lines, matcher, st.cursor + dir, dir)
-			if found then
-				st.cursor = found
-				st.top = math.max(1, found - math.floor(view_h / 2))
-				local ord, cnt = match_stats(plain_lines, matcher, found)
-				st.status_msg = string.format("%s%s [%d/%d]", dir > 0 and "/" or "?", last_query, ord, cnt)
+
+		if not stream then
+			return
+		end
+
+		while true do
+			local val, event = stream:recv()
+			if not event or event == 0 then
+				break
+			elseif event == 1 then
+				if val and val ~= "" then
+					last_query = val
+					last_dir = dir
+					st.hl_query = val
+					local matcher = make_matcher(val)
+					local found = search_matches(plain_lines, matcher, orig_cursor + dir, dir)
+					if found then
+						st.cursor = found
+						st.top = math.max(1, found - math.floor(view_h / 2))
+						local ord, cnt = match_stats(plain_lines, matcher, found)
+						st.status_msg = string.format("%s%s [%d/%d]", dir > 0 and "/" or "?", val, ord, cnt)
+					else
+						st.status_msg = "未找到: " .. val
+					end
+				else
+					st.cursor, st.top = orig_cursor, orig_top
+					st.hl_query = prev_hl
+				end
+				break
+			elseif event == 2 then
+				st.cursor, st.top = orig_cursor, orig_top
+				last_query, st.hl_query = prev_query, prev_hl
+				st.status_msg = ""
+				break
 			else
-				st.status_msg = "未找到: " .. last_query
+				-- event == 3: live typing
+				if val and val ~= "" then
+					local m = make_matcher(val)
+					local found = search_matches(plain_lines, m, orig_cursor + dir, dir)
+					if found then
+						st.cursor = found
+						st.top = math.max(1, found - math.floor(view_h / 2))
+					end
+					st.hl_query = val
+					st.status_msg = found and string.format("/%s", val) or ("未找到: " .. val)
+				else
+					st.cursor, st.top = orig_cursor, orig_top
+					st.hl_query = prev_hl or ""
+					st.status_msg = ""
+				end
+				clamp_cursor()
+				sync_view()
 			end
 		end
 	end
