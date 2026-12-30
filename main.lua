@@ -51,6 +51,7 @@ end
 
 local BG_BAR = "#3c3836"
 local BG_CUR = "#3c3836"
+local BG_YANK = "#3d4c3a"
 local FG_TEXT = "#ebdbb2"
 local FG_DIM = "#a89984"
 local COL_NORMAL = "#d79921"
@@ -115,7 +116,29 @@ function Overlay:redraw()
 		widgets[#widgets + 1] = ui.Text.parse(doc.ansi_lines[st.cursor] or ""):area(row_rect):wrap(ui.Wrap.NO):bg(BG_CUR)
 	end
 
+	local ys = st.yspan
+	if ys and doc.plain_lines then
+		local l1, c1, l2, c2 = ys[1], ys[2] or 1, ys[3], ys[4] or -1
+		for i = math.max(l1, top), math.min(l2, last) do
+			local raw_line = doc.plain_lines[i] or ""
+			local bs = (i == l1) and math.max(1, c1) or 1
+			local be = (i == l2 and c2 ~= -1) and math.min(#raw_line, c2) or #raw_line
+			if bs <= be and #raw_line > 0 then
+				local prefix = raw_line:sub(1, bs - 1):gsub("\t", "    ")
+				local seg = raw_line:sub(bs, be):gsub("\t", "    ")
+				local col_w = str_width(prefix)
+				local seg_w = str_width(seg)
+				if col_w < area.w and seg_w > 0 then
+					local w = math.min(seg_w, area.w - col_w)
+					local row_rect = area({ x = area.x + col_w, y = area.y + (i - top), w = w, h = 1 })
+					widgets[#widgets + 1] = ui.Text(seg):area(row_rect):fg(FG_TEXT):bg(BG_YANK):wrap(ui.Wrap.NO)
+				end
+			end
+		end
+	end
+
 	local hl_q = st.hl_query
+
 	if hl_q and hl_q ~= "" and doc.plain_lines then
 		local lower = not hl_q:match("%u")
 		local needle = lower and hl_q:lower() or hl_q
@@ -357,6 +380,340 @@ local function range_list(lines, cur, around)
 	return ls, le
 end
 
+local function trim_pos(str, s, e)
+	while s <= e and str:sub(s, s):match("^%s$") do s = s + 1 end
+	while e >= s and str:sub(e, e):match("^%s$") do e = e - 1 end
+	if s > e then return nil end
+	return s, e
+end
+
+local function next_term(str, init)
+	local bs, be
+	for _, t in ipairs({ "。", "！", "？", "!", "?" }) do
+		local s, e = str:find(t, init, true)
+		if s and (not bs or s < bs) then bs, be = s, e end
+	end
+	local p = init
+	while true do
+		local s = str:find(".", p, true)
+		if not s then break end
+		local nxt = str:sub(s + 1, s + 1)
+		if nxt == "" or nxt:match("^%s$") then
+			if not bs or s < bs then bs, be = s, s end
+			break
+		end
+		p = s + 1
+	end
+	return bs, be
+end
+
+local function find_sentence_spans(str)
+	local spans, cur = {}, 1
+	while cur <= #str do
+		local ts, te = next_term(str, cur)
+		if not ts then
+			local cs, ce = trim_pos(str, cur, #str)
+			if cs then spans[#spans + 1] = { i_s = cs, i_e = ce, a_s = cs, a_e = te } end
+			break
+		end
+		local cs, ce = trim_pos(str, cur, ts - 1)
+		if cs then
+			spans[#spans + 1] = { i_s = cs, i_e = ce, a_s = cs, a_e = te }
+		end
+		cur = te + 1
+	end
+	return spans
+end
+
+local function range_sentence(lines, cur, around)
+	if is_blank(lines[cur]) then return nil, "当前不在句子中" end
+	local n = #lines
+	local first, last = cur, cur
+	while first > 1 and last - first < 40 do
+		local l = lines[first - 1]
+		if is_blank(l) or is_fence(l) or head_bytes(l) then break end
+		first = first - 1
+	end
+	while last < n and last - first < 40 do
+		local l = lines[last + 1]
+		if is_blank(l) or is_fence(l) or head_bytes(l) then break end
+		last = last + 1
+	end
+
+	local parts, starts, pos = {}, {}, 0
+	for i = first, last do
+		starts[#starts + 1] = pos + 1
+		parts[#parts + 1] = lines[i]
+		pos = pos + #lines[i] + 1
+	end
+	local str = table.concat(parts, "\n")
+
+	local function map_byte(idx)
+		for i = #starts, 1, -1 do
+			local st_i = starts[i]
+			if idx >= st_i then
+				return first + i - 1, math.min(idx - st_i + 1, math.max(#lines[first + i - 1], 1))
+			end
+		end
+		return first, 1
+	end
+
+	local fallback
+	for _, s in ipairs(find_sentence_spans(str)) do
+		local bs = around and s.a_s or s.i_s
+		local be = around and s.a_e or s.i_e
+		local fl, fc = map_byte(bs)
+		local tl, tc = map_byte(be)
+		local reg = { fl, fc, tl, tc }
+		if fl <= cur and cur <= tl then return reg end
+		if not fallback and fl > cur then fallback = reg end
+	end
+	if fallback then return fallback end
+	return nil, "未找到句子"
+end
+
+local function nearest_line_match(lines, cur, pick)
+	local n = #lines
+	for d = 0, n - 1 do
+		local order = d == 0 and { cur } or { cur + d, cur - d }
+		for _, l in ipairs(order) do
+			if l >= 1 and l <= n then
+				local res = pick(lines[l], l)
+				if res then return res end
+			end
+		end
+	end
+	return nil, "未找到匹配对象"
+end
+
+local function range_wikilink(lines, cur, around)
+	return nearest_line_match(lines, cur, function(line, l)
+		local s, e, inner = line:find("%[%[([^%[%]]-)%]%]", 1)
+		if not s then return nil end
+		if not around then
+			local bar = inner:find("|", 1, true) or (#inner + 1)
+			local t_s, t_e = trim_pos(inner, 1, bar - 1)
+			if not t_s then return nil end
+			local base = s + 2
+			return { l, base + t_s - 1, l, base + t_e - 1 }
+		end
+		return { l, s, l, e }
+	end)
+end
+
+local function strip_with_links(raw)
+	local plain, links, pos, active_url, link_start = {}, {}, 1, nil, nil
+	local n = #raw
+	while pos <= n do
+		if raw:sub(pos, pos) == "\27" then
+			local s, e, osc_url = raw:find("^\27%]8;;([^\7\27]*)[\7]", pos)
+			if not s then
+				s, e, osc_url = raw:find("^\27%]8;;([^\7\27]*)\27\\", pos)
+			end
+			if s then
+				if osc_url == "" then
+					if active_url and link_start then
+						local cur_plain = table.concat(plain)
+						links[#links + 1] = { s = link_start, e = #cur_plain, url = active_url }
+					end
+					active_url, link_start = nil, nil
+				else
+					active_url = osc_url
+				end
+				pos = e + 1
+			else
+				local _, e2 = raw:find("^\27%[[0-9;?]*[a-zA-Z]", pos)
+				if not e2 then _, e2 = raw:find("^\27%][^\7\27]*\7", pos) end
+				if not e2 then _, e2 = raw:find("^\27%].-\27\\", pos) end
+				if not e2 then _, e2 = raw:find("^\27[()][0-9A-Z]", pos) end
+				pos = e2 and (e2 + 1) or (pos + 1)
+			end
+		else
+			local ch = raw:sub(pos, pos)
+			if active_url and not link_start and not ch:match("%s") then
+				link_start = #plain + 1
+			end
+			plain[#plain + 1] = ch
+			pos = pos + 1
+		end
+	end
+	if active_url and link_start then
+		links[#links + 1] = { s = link_start, e = #plain, url = active_url }
+	end
+	return links
+end
+
+local function range_link(lines, cur, around, raw_lines)
+	return nearest_line_match(lines, cur, function(_, l)
+		local links = strip_with_links(raw_lines[l] or "")
+		local lk = links[1]
+		if not lk or lk.e < lk.s then return nil end
+		if around then
+			return { l, lk.s, l, lk.e }
+		end
+		return { l, lk.s, l, lk.e, text = lk.url }
+	end)
+end
+
+local TRAIL_TRIM = { ",", ";", ".", ":", ")", "]", "}", "，", "。", "；", "）", "】", "”" }
+
+local function trim_trail(s)
+	local changed = true
+	while changed and #s > 1 do
+		changed = false
+		for _, t in ipairs(TRAIL_TRIM) do
+			if s:sub(-#t) == t then
+				s = s:sub(1, -#t - 1)
+				changed = true
+				break
+			end
+		end
+	end
+	return s
+end
+
+local function range_path(lines, cur, around)
+	return nearest_line_match(lines, cur, function(line, l)
+		local best, quoted_spans = nil, {}
+		for _, pat in ipairs({ '"(.-)"', "'(.-)'" }) do
+			local init = 1
+			while true do
+				local s, e, inner = line:find(pat, init)
+				if not s then break end
+				quoted_spans[#quoted_spans + 1] = { s, e }
+				if (inner:find("/", 1, true) or inner:find("\\", 1, true)) and not inner:match("^https?://") then
+					local cs, ce = around and s or (s + 1), around and e or (e - 1)
+					if cs <= ce and (not best or cs < best[2]) then best = { l, cs, l, ce } end
+				end
+				init = e + 1
+			end
+		end
+		local init = 1
+		while true do
+			local s, e = line:find("%S+", init)
+			if not s then break end
+			local raw = line:sub(s, e)
+			local clean = trim_trail(raw)
+			local cs, ce = s, s + #clean - 1
+			local looks_path = clean:find("/", 1, true) or clean:find("\\", 1, true)
+			local is_url = clean:match("^%a[%w+.-]*://") ~= nil
+			if clean ~= "" and looks_path and not is_url then
+				local in_q = false
+				for _, r in ipairs(quoted_spans) do
+					if cs >= r[1] and ce <= r[2] then in_q = true break end
+				end
+				if not in_q and (not best or cs < best[2]) then best = { l, cs, l, ce } end
+			end
+			init = e + 1
+		end
+		return best
+	end)
+end
+
+local function spans_on_line(line)
+	local results = {}
+	local function push(s, e)
+		for i, r in ipairs(results) do
+			if r[1] == s then
+				if e > r[2] then results[i] = { s, e } end
+				return
+			end
+		end
+		results[#results + 1] = { s, e }
+	end
+
+	local function extend_time(de)
+		local e = de
+		local _, sep_e = line:find("^[ T]", e + 1)
+		if sep_e then
+			local hs, he = line:find("^(%d%d:%d%d)", sep_e + 1)
+			if hs then
+				e = he
+				local _, se = line:find("^:(%d%d)", e + 1)
+				if se then e = se end
+				local _, ms_e = line:find("^%.%d+", e + 1)
+				if ms_e then e = ms_e end
+				local z_s, z_e = line:find("^Z", e + 1)
+				if z_s then
+					e = z_e
+				else
+					local tz_s, tz_e = line:find("^[+-]%d%d:?%d%d", e + 1)
+					if tz_s then e = tz_e end
+				end
+			end
+		end
+		return e
+	end
+
+	local init = 1
+	while true do
+		local s, e = line:find("%d%d%d%d[%-/]%d%d[%-/]%d%d", init)
+		if not s then break end
+		push(s, extend_time(e))
+		init = s + 1
+	end
+
+	init = 1
+	while true do
+		local s, e = line:find("%d%d:%d%d", init)
+		if not s then break end
+		local covered = false
+		for _, r in ipairs(results) do
+			if s > r[1] and e <= r[2] then covered = true break end
+		end
+		if not covered then
+			local ee = e
+			local _, se = line:find("^:(%d%d)", ee + 1)
+			if se then ee = se end
+			local _, ms_e = line:find("^%.%d+", ee + 1)
+			if ms_e then ee = ms_e end
+			push(s, ee)
+		end
+		init = s + 1
+	end
+	return results
+end
+
+local function range_date(lines, cur)
+	return nearest_line_match(lines, cur, function(line, l)
+		local r = spans_on_line(line)[1]
+		if r then return { l, r[1], l, r[2] } end
+		return nil
+	end)
+end
+
+local function range_uuid(lines, cur)
+	return nearest_line_match(lines, cur, function(line, l)
+		local s, e = line:find("%f[%w]%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x%f[^%w]")
+		if s then return { l, s, l, e } end
+		return nil
+	end)
+end
+
+local function range_url(lines, cur)
+	return nearest_line_match(lines, cur, function(line, l)
+		local s, e = line:find("https?://[^%s<>\"'%]]+")
+		if s then return { l, s, l, e } end
+		return nil
+	end)
+end
+
+local function range_ip_port(lines, cur)
+	return nearest_line_match(lines, cur, function(line, l)
+		local s, e = line:find("%f[%d]%d+%.%d+%.%d+%.%d+:?%d*")
+		if s then return { l, s, l, e } end
+		return nil
+	end)
+end
+
+local function range_ipv4(lines, cur)
+	return nearest_line_match(lines, cur, function(line, l)
+		local s, e = line:find("%f[%d]%d+%.%d+%.%d+%.%d+%f[%D]")
+		if s then return { l, s, l, e } end
+		return nil
+	end)
+end
+
 local function para_boundary(lines, cur, forward)
 	local n = #lines
 	if forward then
@@ -498,6 +855,7 @@ local function run_vim()
 		ui_st.buf = st.buf
 		ui_st.status_msg = st.status_msg
 		ui_st.hl_query = st.hl_query or ""
+		ui_st.yspan = st.yspan
 		local h = refresh(ui_st)
 		if h then view_h = math.max(1, h - 1) end
 	end
@@ -512,11 +870,36 @@ local function run_vim()
 		local slice = {}
 		for i = lo, hi do slice[#slice + 1] = plain_lines[i] end
 		ya.clipboard(table.concat(slice, "\n"))
+		st.yspan = { lo, 1, hi, -1 }
 		st.status_msg = string.format("已复制 %d 行", hi - lo + 1)
 	end
 
+	local function do_yank_span(sp)
+		local l1, c1, l2, c2 = sp[1], sp[2], sp[3], sp[4]
+		if not (l1 and c1 and l2 and c2) then
+			st.status_msg = "无匹配范围"
+			return
+		end
+		local text = sp.text
+		if not text then
+			if l1 == l2 then
+				text = plain_lines[l1]:sub(c1, c2 ~= -1 and c2 or nil)
+			else
+				local parts = { plain_lines[l1]:sub(c1) }
+				for i = l1 + 1, l2 - 1 do parts[#parts + 1] = plain_lines[i] end
+				parts[#parts + 1] = plain_lines[l2]:sub(1, c2 ~= -1 and c2 or nil)
+				text = table.concat(parts, "\n")
+			end
+		end
+		ya.clipboard(text)
+		st.yspan = { l1, c1, l2, c2 }
+		st.status_msg = string.format("已复制 %d 字符", utf8.len(text) or #text)
+	end
+
 	local function apply_range(lo, hi)
-		if type(lo) == "number" then
+		if type(lo) == "table" then
+			do_yank_span(lo)
+		elseif type(lo) == "number" then
 			do_yank(lo, hi)
 		else
 			st.status_msg = (type(hi) == "string" and hi) or "无匹配范围"
@@ -704,10 +1087,26 @@ local function run_vim()
 			if k == "g" then apply_range(yd ~= "" and cnt or 1, st.cursor) end
 		else
 			st.buf = ""
-			local objs = { p = range_para, c = range_code, s = range_head, l = range_list }
+			local objs = {
+				p = range_para,
+				c = range_code,
+				s = range_head,
+				l = range_list,
+				S = range_sentence,
+				m = range_wikilink,
+				L = range_link,
+				P = range_path,
+				D = range_date,
+				x = range_uuid,
+				u = range_url,
+				I = range_ip_port,
+				N = range_ipv4,
+			}
 			local fn = objs[k]
 			if fn then
-				apply_range(fn(plain_lines, st.cursor, suf == "a"))
+				apply_range(fn(plain_lines, st.cursor, suf == "a", raw_lines))
+			else
+				st.status_msg = "未知文本对象（已取消）"
 			end
 		end
 		return false
@@ -715,6 +1114,7 @@ local function run_vim()
 
 	local function step(k)
 		if k == nil then return false end
+		st.yspan = nil
 
 		if st.buf:find("y", 1, true) == 1 then
 			return handle_yank(k)
